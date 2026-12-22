@@ -1,9 +1,13 @@
+import re
 import time
 import json
 import torch
 import requests
 import numpy as np
 from PIL import Image
+from io import BytesIO
+from queue import Empty, SimpleQueue
+from concurrent.futures import ThreadPoolExecutor
 import os
 from dotenv import load_dotenv
 
@@ -15,6 +19,11 @@ BEARER_TOKEN = os.getenv("BEARER_TOKEN")
 HEADERS = {"Authorization": f"Bearer {BEARER_TOKEN}"}
 
 POLLING = 0.5
+
+# The link to the remote is limited per connection, so a file is fetched in
+# ranges over several connections. The bytes are the same as in a plain download.
+CONNECTIONS = 4
+CHUNK = 1024 * 1024
 
 
 def get_job_output(inputs, outputs):
@@ -101,6 +110,68 @@ def forget_remote_job(remote_url, prompt_id):
         print(f"NetDist: could not delete remote history entry {prompt_id}:\n", e)
 
 
+def download_ranges(url):
+    def get_range(session, start, end, **kwargs):
+        headers = {**HEADERS, "Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+        return session.get(url, timeout=16, headers=headers, verify=VERIFY, **kwargs)
+
+    def parse_range(r):
+        m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
+        if r.status_code != 206 or not m:
+            raise OSError(f"no usable range in response (HTTP {r.status_code})")
+        return tuple(int(x) for x in m.groups())
+
+    def worker(session):
+        while True:
+            try:
+                start = todo.get_nowait()
+            except Empty:
+                return
+            end = min(start + CHUNK, total) - 1
+            r = get_range(session, start, end)
+            if parse_range(r) != (start, end, total) or len(r.content) != end - start + 1:
+                raise OSError(f"wrong range returned for bytes {start}-{end}")
+            parts[start] = r.content
+
+    def extra_worker():
+        with requests.Session() as session:
+            worker(session)
+
+    parts = {}
+    todo = SimpleQueue()
+    with requests.Session() as session, ThreadPoolExecutor(CONNECTIONS - 1) as pool:
+        # The first range also tells the total size; the others start while it downloads.
+        first = get_range(session, 0, CHUNK - 1, stream=True)
+        first.raise_for_status()
+        if first.status_code == 200:  # ranges not supported: this is the whole file
+            return first.content
+        start, end, total = parse_range(first)
+        if (start, end) != (0, min(CHUNK, total) - 1):
+            raise OSError("wrong first range returned")
+        for offset in range(CHUNK, total, CHUNK):
+            todo.put(offset)
+        extra = [pool.submit(extra_worker) for _ in range(min(CONNECTIONS - 1, todo.qsize()))]
+        parts[0] = first.content
+        worker(session)
+        for f in extra:
+            f.result()
+
+    data = b"".join(parts[k] for k in sorted(parts))
+    if len(data) != total:
+        raise OSError(f"got {len(data)} of {total} bytes")
+    return data
+
+
+def download(url):
+    try:
+        return download_ranges(url)
+    except Exception as e:
+        print("NetDist: parallel download failed, retrying with one connection:\n", e)
+    r = requests.get(url, timeout=16, headers=HEADERS, verify=VERIFY)
+    r.raise_for_status()
+    return r.content
+
+
 def fetch_from_remote(remote_url, job_id):
     def img_to_torch(img):
         image = img.convert("RGB")
@@ -117,9 +188,7 @@ def fetch_from_remote(remote_url, job_id):
         for i in outputs:
             img_url = f"{remote_url}/view?filename={i['filename']}&subfolder={i['subfolder']}&type={i['type']}"
 
-            ir = requests.get(img_url, stream=True, timeout=16, headers=HEADERS, verify=VERIFY)
-            ir.raise_for_status()
-            img = Image.open(ir.raw)
+            img = Image.open(BytesIO(download(img_url)))
             images.append(img_to_torch(img))
     finally:
         forget_remote_job(remote_url, prompt_id)
