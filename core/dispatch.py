@@ -3,7 +3,6 @@ import time
 import json
 import torch
 import random
-import requests
 import numpy as np
 from PIL import Image
 from copy import deepcopy
@@ -16,11 +15,14 @@ VERIFY = CERT_PATH if CERT_PATH else True
 BEARER_TOKEN = os.getenv("BEARER_TOKEN")
 HEADERS = {"Authorization": f"Bearer {BEARER_TOKEN}"}
 
+from . import http
 from .utils import clean_url, get_client_id
+
+_remote_os = {}  # per remote, asked once
 
 
 def clear_remote_queue(remote_url):
-    r = requests.get(f"{remote_url}/queue", timeout=30, headers=HEADERS, verify=VERIFY)
+    r = http.get(f"{remote_url}/queue", timeout=30, headers=HEADERS, verify=VERIFY)
     r.raise_for_status()
     queue = r.json()
 
@@ -29,18 +31,19 @@ def clear_remote_queue(remote_url):
     for k in queue.get("queue_pending", []):
         if k[3].get("client_id") == client_id:
             to_cancel.append(k[1])  # job UUID
-    r = requests.post(
-        f"{remote_url}/queue",
-        json={"delete": to_cancel},
-        timeout=30,
-        headers=HEADERS,
-        verify=VERIFY,
-    )
-    r.raise_for_status()
+    if to_cancel:
+        r = http.post(
+            f"{remote_url}/queue",
+            json={"delete": to_cancel},
+            timeout=30,
+            headers=HEADERS,
+            verify=VERIFY,
+        )
+        r.raise_for_status()
 
     for k in queue.get("queue_running", []):
         if k[3].get("client_id") == client_id:
-            r = requests.post(
+            r = http.post(
                 f"{remote_url}/interrupt",
                 json={},
                 timeout=30,
@@ -52,18 +55,21 @@ def clear_remote_queue(remote_url):
 
 
 def get_remote_os(remote_url):
+    if remote_url in _remote_os:
+        return _remote_os[remote_url]
     url = f"{remote_url}/system_stats"
-    r = requests.get(url, timeout=30, headers=HEADERS, verify=VERIFY)
+    r = http.get(url, timeout=30, headers=HEADERS, verify=VERIFY)
     r.raise_for_status()
     data = r.json()
-    return data["system"]["os"]
+    _remote_os[remote_url] = data["system"]["os"]
+    return _remote_os[remote_url]
 
 
 def get_output_nodes(remote_url):
     # I'm 90% sure this could just use the
     # list from the host but better safe than sorry
     url = f"{remote_url}/object_info"
-    r = requests.get(url, timeout=30, headers=HEADERS, verify=VERIFY)
+    r = http.get(url, timeout=30, headers=HEADERS, verify=VERIFY)
     r.raise_for_status()
     data = r.json()
     out = [k for k, v in data.items() if v.get("output_node")]
@@ -155,7 +161,7 @@ def dispatch_to_remote(
         },
     }
     headers = {**HEADERS, "Content-Type": "application/json"}
-    ar = requests.post(
+    ar = http.post(
         f"{remote_url}/prompt",
         data=json.dumps(data),
         headers=headers,

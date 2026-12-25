@@ -2,7 +2,6 @@ import re
 import time
 import json
 import torch
-import requests
 import numpy as np
 from PIL import Image
 from io import BytesIO
@@ -11,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from dotenv import load_dotenv
 
+from . import http
+
 load_dotenv()
 CERT_PATH = os.getenv("CERT_PATH")
 VERIFY = CERT_PATH if CERT_PATH else True
@@ -18,7 +19,7 @@ VERIFY = CERT_PATH if CERT_PATH else True
 BEARER_TOKEN = os.getenv("BEARER_TOKEN")
 HEADERS = {"Authorization": f"Bearer {BEARER_TOKEN}"}
 
-POLLING = 0.5
+POLLING = 0.2
 
 # The link to the remote is limited per connection, so a file is fetched in
 # ranges over several connections. The bytes are the same as in a plain download.
@@ -54,16 +55,18 @@ def wait_for_job(remote_url, job_id):
         # Check the queue before history: a job that finishes between the two requests
         # is then still found in history instead of being reported as missing.
         try:
-            qr = requests.get(f"{remote_url}/queue", timeout=30, headers=HEADERS, verify=VERIFY)
+            qr = http.get(f"{remote_url}/queue", timeout=30, headers=HEADERS, verify=VERIFY)
             qr.raise_for_status()
         except Exception as e:
             print("NetDist caught error while checking remote queue:\n", e)
             fail += 1
             continue
-        queued = job_in_queue(qr.json())
+        if job_in_queue(qr.json()):
+            time.sleep(POLLING)
+            continue
 
         try:
-            r = requests.get(f"{remote_url}/history", timeout=30, headers=HEADERS, verify=VERIFY)
+            r = http.get(f"{remote_url}/history", timeout=30, headers=HEADERS, verify=VERIFY)
             r.raise_for_status()
         except Exception as e:
             print("NetDist caught error while fetching output image:\n", e)
@@ -84,11 +87,8 @@ def wait_for_job(remote_url, job_id):
                         )
                 return [], i
 
-        if not queued:
-            print(f"NetDist: remote job {job_id} not found in remote queue or history.")
-            return [], None
-
-        time.sleep(POLLING)
+        print(f"NetDist: remote job {job_id} not found in remote queue or history.")
+        return [], None
     raise OSError("Failed to fetch image from remote client!")
 
 
@@ -98,7 +98,7 @@ def forget_remote_job(remote_url, prompt_id):
     if not prompt_id:
         return
     try:
-        r = requests.post(
+        r = http.post(
             f"{remote_url}/history",
             json={"delete": [prompt_id]},
             timeout=30,
@@ -133,13 +133,10 @@ def download_ranges(url):
                 raise OSError(f"wrong range returned for bytes {start}-{end}")
             parts[start] = r.content
 
-    def extra_worker():
-        with requests.Session() as session:
-            worker(session)
-
     parts = {}
     todo = SimpleQueue()
-    with requests.Session() as session, ThreadPoolExecutor(CONNECTIONS - 1) as pool:
+    session = http.session()
+    with ThreadPoolExecutor(CONNECTIONS - 1) as pool:
         # The first range also tells the total size; the others start while it downloads.
         first = get_range(session, 0, CHUNK - 1, stream=True)
         first.raise_for_status()
@@ -150,7 +147,7 @@ def download_ranges(url):
             raise OSError("wrong first range returned")
         for offset in range(CHUNK, total, CHUNK):
             todo.put(offset)
-        extra = [pool.submit(extra_worker) for _ in range(min(CONNECTIONS - 1, todo.qsize()))]
+        extra = [pool.submit(worker, session) for _ in range(min(CONNECTIONS - 1, todo.qsize()))]
         parts[0] = first.content
         worker(session)
         for f in extra:
@@ -167,7 +164,7 @@ def download(url):
         return download_ranges(url)
     except Exception as e:
         print("NetDist: parallel download failed, retrying with one connection:\n", e)
-    r = requests.get(url, timeout=16, headers=HEADERS, verify=VERIFY)
+    r = http.get(url, timeout=16, headers=HEADERS, verify=VERIFY)
     r.raise_for_status()
     return r.content
 
