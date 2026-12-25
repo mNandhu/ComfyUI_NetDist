@@ -97,17 +97,22 @@ def forget_remote_job(remote_url, prompt_id):
     it restarts: drop this one once its images are fetched (or failed)."""
     if not prompt_id:
         return
-    try:
-        r = http.post(
-            f"{remote_url}/history",
-            json={"delete": [prompt_id]},
-            timeout=30,
-            headers=HEADERS,
-            verify=VERIFY,
-        )
-        r.raise_for_status()
-    except Exception as e:
-        print(f"NetDist: could not delete remote history entry {prompt_id}:\n", e)
+    for last_try in (False, True):
+        try:
+            r = http.post(
+                f"{remote_url}/history",
+                json={"delete": [prompt_id]},
+                timeout=30,
+                headers=HEADERS,
+                verify=VERIFY,
+            )
+            r.raise_for_status()
+            return
+        except Exception as e:
+            if last_try:
+                print(f"NetDist: could not delete remote history entry {prompt_id}:\n", e)
+            else:
+                http.reset()  # the open connection may be dead: retry on a new one
 
 
 def download_ranges(url):
@@ -136,9 +141,11 @@ def download_ranges(url):
     parts = {}
     todo = SimpleQueue()
     session = http.session()
-    with ThreadPoolExecutor(CONNECTIONS - 1) as pool:
-        # The first range also tells the total size; the others start while it downloads.
-        first = get_range(session, 0, CHUNK - 1, stream=True)
+    # The first range also tells the total size; the others start while it downloads.
+    with (
+        ThreadPoolExecutor(CONNECTIONS - 1) as pool,
+        get_range(session, 0, CHUNK - 1, stream=True) as first,
+    ):
         first.raise_for_status()
         if first.status_code == 200:  # ranges not supported: this is the whole file
             return first.content

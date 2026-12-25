@@ -29,6 +29,15 @@ def session():
         return _session
 
 
+def reset():
+    """Drop the open connections: the next request makes new ones."""
+    global _session
+    with _lock:
+        if _session is not None:
+            _session.close()
+            _session = None
+
+
 def get(url, **kwargs):
     return session().get(url, **kwargs)
 
